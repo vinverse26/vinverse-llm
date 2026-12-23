@@ -5,9 +5,10 @@ load_dotenv()
 import json
 from typing import Optional, List, Dict, Any
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from pydantic import BaseModel
 
+from .cors import add_cors
 from .gateway import GatewayRequest, GatewayResponse, handle_gateway
 from .mcp_client import fetch_project_context
 from .model_router import call_model
@@ -19,9 +20,11 @@ app = FastAPI(
         "POST /consult is the application chat endpoint. "
         "POST /v1/messages is an Anthropic Messages gateway: it forwards the standard "
         "request parameters to Claude and, by default, runs a multi-step loop over the "
-        "tools advertised by the Vinverse MCP server."
+        "tools advertised by the Vinverse MCP server. "
+        "A browser request from the platform UI origins always skips that loop."
     ),
 )
+add_cors(app)
 
 
 class ConsultRequest(BaseModel):
@@ -64,7 +67,9 @@ async def consult(payload: ConsultRequest):
                 "Claude's message plus a vinverse trace. When stream is true the body is "
                 "text/event-stream instead: a vinverse.tools event, Anthropic stream events, "
                 "vinverse.tool_result for each MCP call, and a final vinverse.message event "
-                "with this shape."
+                "with this shape. Each event is one SSE frame a browser fetch reader can split "
+                "on a blank line. Browser requests from the platform UI do not run MCP tools, "
+                "so they omit vinverse.tool_result."
             ),
         },
         422: {"description": "The request parameters are invalid."},
@@ -73,15 +78,20 @@ async def consult(payload: ConsultRequest):
         503: {"description": "The MCP server could not be listed, so project tools were unavailable."},
     },
 )
-async def create_message(payload: GatewayRequest):
+async def create_message(payload: GatewayRequest, request: Request):
     """Send a Claude Messages request, optionally running Vinverse MCP tools.
 
     Claude chooses which discovered tools to call. This service executes those
     MCP tools and sends the results back until Claude returns a final answer
     or `vinverse.max_steps` is reached. Set `vinverse.use_mcp_tools` to false
     to skip the MCP server and make a single Claude call.
+
+    Requests whose Origin is a platform UI origin (localhost:5173, vinverse.ai,
+    www.vinverse.ai) always skip MCP tools, including deploy_app. Pass the
+    Master Consultant instruction and project context in `system`. Set `stream`
+    to true for text/event-stream frames a browser can read with fetch.
     """
-    return await handle_gateway(payload)
+    return await handle_gateway(payload, origin=request.headers.get("origin"))
 
 
 @app.get("/health")

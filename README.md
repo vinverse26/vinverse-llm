@@ -86,9 +86,9 @@ A minimal request:
 
 `vinverse` is not sent to Claude:
 
-- `use_mcp_tools` (default `true`) lists the MCP server and lets the loop execute those tools. `false` skips MCP and makes one Claude call.
+- `use_mcp_tools` (default `true`) lists the MCP server and lets the loop execute those tools. `false` skips MCP and makes one Claude call. A request whose `Origin` is a platform UI origin always runs as `false`, so a browser cannot invoke `deploy_app`. Callers that do not send one of those origins keep the default.
 - `max_steps` (default 8, maximum 16) is how many tool rounds the service will run.
-- `project_id`, when set, is added to the system prompt so project tools are called with the right id. It is not injected into tool arguments.
+- `project_id`, when set, is added to the system prompt so project tools are called with the right id. It is not injected into tool arguments. It is not appended when MCP tools are off.
 
 The JSON response is Claude's message (`id`, `type`, `role`, `content`, `stop_reason`, `usage`, …) plus `vinverse`:
 
@@ -99,7 +99,46 @@ The JSON response is Claude's message (`id`, `type`, `role`, `content`, `stop_re
 - `usage_total` — token usage summed across the loop
 - `api_version` — `2026-10-21`, or `2023-06-01` when sampling parameters were sent
 
-With `stream: true` the response is `text/event-stream`. It starts with `vinverse.tools` (the names offered to Claude), then Anthropic stream events for each model call, `vinverse.tool_result` after each MCP call, and `vinverse.message` with the same JSON body as the non-streaming response.
+With `stream: true` the response is `text/event-stream`. It starts with `vinverse.tools` (the names offered to Claude), then Anthropic stream events for each model call, `vinverse.tool_result` after each MCP call, and `vinverse.message` with the same JSON body as the non-streaming response. The platform UI uses the browser shape below, which does not include `vinverse.tool_result`.
+
+### Platform chat from the browser
+
+The UI at `http://localhost:5173` (and `http://127.0.0.1:5173`), `https://vinverse.ai`, and `https://www.vinverse.ai` can call `POST /v1/messages` directly. `OPTIONS` preflight allows `POST` with `Content-Type: application/json` and whatever headers the browser asks to send. The response echoes that origin in `Access-Control-Allow-Origin` and sets `Access-Control-Allow-Credentials: true`, including on a streamed body and on a validation error. Any other origin is rejected at preflight. `CORS_ORIGINS` adds origins; it does not remove these four. It is read when the process starts.
+
+`POST /consult` is the same handler as before. A browser `Origin` only adds the CORS headers above; the JSON body is unchanged.
+
+Send the Master Consultant instruction and the project context in the top-level `system` field (a string, or a list of `{ "type": "text", "text": "..." }` blocks). With MCP tools off, that field is forwarded as written. `model`, `max_tokens`, and `messages` are required. The chat model to send is `claude-haiku-5-5`.
+
+```json
+{
+  "model": "claude-haiku-5-5",
+  "max_tokens": 1024,
+  "stream": true,
+  "system": "You are the Master Consultant.\n\nPROJECT CONTEXT:\nproblem: pricing",
+  "messages": [{"role": "user", "content": "What should we decide?"}],
+  "vinverse": {"use_mcp_tools": false}
+}
+```
+
+`stream: true` responds with `Content-Type: text/event-stream`, `Cache-Control: no-cache, no-transform`, and `X-Accel-Buffering: no`. `EventSource` only sends GET, so read `response.body` with `fetch`. Frames are separated by a blank line. Each frame is one `event` line and one JSON `data` line:
+
+```
+event: vinverse.tools
+data: {"tools": []}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello"}}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": " there"}}
+
+event: vinverse.message
+data: {"id": "msg_...", "type": "message", "role": "assistant", "content": [{"type": "text", "text": "Hello there"}], "stop_reason": "end_turn", "usage": {"input_tokens": 5, "output_tokens": 7}, "vinverse": {"steps": 1, "tools_offered": [], "tool_calls": [], "stopped_reason": null, "usage_total": {"input_tokens": 5, "output_tokens": 7}, "api_version": "2026-10-21"}}
+```
+
+`vinverse.tools` is first. Anthropic events (`message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `message_delta`, `message_stop`, and any other type the SDK emits) follow, with `event` set to that type. Append `data.delta.text` when `event` is `content_block_delta` and `data.delta.type` is `text_delta`. `vinverse.message` is last and has the same JSON shape as a non-streaming response. If Claude fails after the stream has started, the last frame is `vinverse.error` (`{"status": <number or null>, "detail": "..."}`) and the HTTP status stays 200. Failures before the stream starts (`422`, missing `ANTHROPIC_API_KEY`, and the other HTTP errors) are JSON, with the same CORS headers.
+
+No new deploy variable is required for the four origins. `ANTHROPIC_API_KEY` must already be set on the task; it is not read from this repo. A proxy in front of the service must not buffer `text/event-stream`.
 
 ### How tools are selected
 

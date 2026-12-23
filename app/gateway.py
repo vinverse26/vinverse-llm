@@ -2,10 +2,14 @@
 Anthropic-compatible gateway with a server-side tool loop.
 
 POST /v1/messages accepts the current Messages parameters and calls Claude with
-ANTHROPIC_API_KEY. When Vinverse MCP tools are enabled (the default), the
-gateway lists the live MCP catalog, offers that catalog to Claude, executes
-only the tools Claude selects, and repeats until a final answer or
-`vinverse.max_steps`.
+ANTHROPIC_API_KEY. When Vinverse MCP tools are enabled (the default for
+callers that do not send a platform UI Origin), the gateway lists the live
+MCP catalog, offers that catalog to Claude, executes only the tools Claude
+selects, and repeats until a final answer or `vinverse.max_steps`.
+
+A request whose Origin is one of the platform UI origins always runs with
+MCP tools off, so a browser chat cannot invoke deploy_app. The caller should
+still send vinverse.use_mcp_tools false.
 
 Tool selection is the model's, not a hardcoded list. POST /consult still
 prefetches only get_project_state and list_project_documents; this module does
@@ -25,6 +29,7 @@ from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .cors import is_ui_origin
 from .mcp_client import execute_mcp_tools, list_mcp_tools
 from .mcp_client import MCPUnavailable
 from .model_router import MissingAPIKey, get_anthropic_client
@@ -210,7 +215,9 @@ class GatewayOptions(BaseModel):
         description=(
             "When true, list the live Vinverse MCP catalog and let Claude call those tools. "
             "The service executes the tools Claude selects and feeds the results back, up to max_steps. "
-            "Set false for a single Claude call that does not contact the MCP server."
+            "Set false for a single Claude call that does not contact the MCP server. "
+            "Requests from a platform UI origin always run with this false, even when the body sets true, "
+            "so a browser chat cannot invoke deploy_app. Other clients keep the default of true."
         ),
     )
     max_steps: int = Field(
@@ -248,7 +255,15 @@ class GatewayRequest(BaseModel):
                     "messages": [{"role": "user", "content": "What documents are on this project?"}],
                     "thinking": {"type": "adaptive"},
                     "vinverse": {"project_id": "prj_123", "max_steps": 8, "use_mcp_tools": True},
-                }
+                },
+                {
+                    "model": "claude-haiku-5-5",
+                    "max_tokens": 1024,
+                    "stream": True,
+                    "system": "You are the Master Consultant.\n\nPROJECT CONTEXT:\nproblem: pricing",
+                    "messages": [{"role": "user", "content": "What should we decide?"}],
+                    "vinverse": {"use_mcp_tools": False},
+                },
             ]
         },
     )
@@ -281,7 +296,13 @@ class GatewayRequest(BaseModel):
         ge=0,
         description="Sample from the top K tokens. Forwarded on API version 2023-06-01. Cannot be combined with thinking.",
     )
-    stream: bool = Field(False, description="When true, the response is server-sent events instead of one JSON message.")
+    stream: bool = Field(
+        False,
+        description=(
+            "When true, the response is text/event-stream. Each event is one SSE frame "
+            "(an event name, a JSON data line, and a blank line) that a browser fetch reader can split on."
+        ),
+    )
     stop_sequences: Optional[list[str]] = Field(None, description="Custom strings that stop generation.")
     tools: Optional[list[ToolDefinition]] = Field(
         None,
@@ -726,7 +747,22 @@ def _sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, default=str)}\n\n"
 
 
-async def handle_gateway(payload: GatewayRequest):
+def disable_mcp_for_ui_origin(payload: GatewayRequest, origin: str | None) -> None:
+    """Keep deploy_app off the browser chat path.
+
+    Server callers do not send a platform UI Origin, so their default stays
+    use_mcp_tools true. A browser on an allowed origin can set the flag or
+    omit it; either way the catalog is not listed and no MCP tool runs.
+    """
+    if not is_ui_origin(origin):
+        return
+    if payload.vinverse.use_mcp_tools:
+        log.info("MCP tools disabled for UI origin %s", origin)
+    payload.vinverse.use_mcp_tools = False
+
+
+async def handle_gateway(payload: GatewayRequest, origin: str | None = None):
+    disable_mcp_for_ui_origin(payload, origin)
     try:
         client = get_anthropic_client()
     except MissingAPIKey as exc:
@@ -750,7 +786,11 @@ async def handle_gateway(payload: GatewayRequest):
         return StreamingResponse(
             iter_gateway_sse(payload, mcp_tools, model_client),
             media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+            headers={
+                # no-transform asks proxies not to compress or buffer the event stream.
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+            },
         )
     try:
         return await run_gateway(payload, mcp_tools, model_client)

@@ -90,6 +90,24 @@ def test_consult_plain_text_when_model_does_not_return_json(monkeypatch):
     assert response.json() == {"reply": "just text", "proposed_state_changes": None}
 
 
+def test_consult_response_shape_is_unchanged_for_a_browser_origin(monkeypatch):
+    async def fake_call(system_prompt, messages):
+        return json.dumps({"reply": "hello", "proposed_state_changes": None})
+
+    monkeypatch.setattr("app.main.call_model", fake_call)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/consult",
+            json={"message": "Hi"},
+            headers={"Origin": "https://vinverse.ai"},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"reply": "hello", "proposed_state_changes": None}
+    assert response.headers["access-control-allow-origin"] == "https://vinverse.ai"
+
+
 def test_consult_requires_message():
     with TestClient(app) as client:
         response = client.post("/consult", json={"project_id": "prj_1"})
