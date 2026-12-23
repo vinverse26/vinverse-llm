@@ -3,6 +3,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import json
+from contextlib import asynccontextmanager
 from typing import Optional, List, Dict, Any
 
 from fastapi import FastAPI, Request
@@ -10,9 +11,23 @@ from pydantic import BaseModel
 
 from .cors import add_cors
 from .gateway import GatewayRequest, GatewayResponse, handle_gateway
+from .mail.routes import router as mail_router
+from .mail.service import build_mail_service
 from .mcp_client import fetch_project_context
 from .model_router import call_model
 from .prompts import SYSTEM_PROMPT, extract_json
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    service = build_mail_service()
+    app.state.mail = service
+    await service.start()
+    try:
+        yield
+    finally:
+        await service.stop()
+
 
 app = FastAPI(
     title="Vinverse LLM Orchestrator",
@@ -21,10 +36,14 @@ app = FastAPI(
         "POST /v1/messages is an Anthropic Messages gateway: it forwards the standard "
         "request parameters to Claude and, by default, runs a multi-step loop over the "
         "tools advertised by the Vinverse MCP server. "
-        "A browser request from the platform UI origins always skips that loop."
+        "A browser request from the platform UI origins always skips that loop. "
+        "GET /v1/projects/{project_id}/emails and GET /v1/emails/unmatched read mail "
+        "from the shared projects mailbox when that reader is configured."
     ),
+    lifespan=lifespan,
 )
 add_cors(app)
+app.include_router(mail_router)
 
 
 class ConsultRequest(BaseModel):

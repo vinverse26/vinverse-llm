@@ -3,3 +3,8 @@ __pycache__/
 .env
 .venv/
 .pytest_cache/
+
+# Projects mailbox store, and service-account keys. Never commit a key.
+data/
+vinverse-projects-email-*.json
+*service-account*.json

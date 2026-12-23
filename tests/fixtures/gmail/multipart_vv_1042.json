@@ -1,0 +1,45 @@
+{
+  "id": "18f0aa11",
+  "threadId": "18f0aa11",
+  "internalDate": "1734926400000",
+  "payload": {
+    "mimeType": "multipart/mixed",
+    "headers": [
+      {
+        "name": "From",
+        "value": "Ada <ada@example.com>"
+      },
+      {
+        "name": "To",
+        "value": "projects@vinverse.ai"
+      },
+      {
+        "name": "Subject",
+        "value": "[VV-1042] Site update"
+      },
+      {
+        "name": "Date",
+        "value": "Mon, 23 Dec 2024 04:00:00 +0000"
+      }
+    ],
+    "parts": [
+      {
+        "mimeType": "multipart/alternative",
+        "parts": [
+          {
+            "mimeType": "text/plain",
+            "body": {
+              "data": "VGhlIGNyYW5lIGlzIG9uIHNpdGUuClByb2plY3Qgbm90ZSBpcyBpbiB0aGUgc3ViamVjdC4="
+            }
+          },
+          {
+            "mimeType": "text/html",
+            "body": {
+              "data": "PGh0bWw-PGJvZHk-PHA-SWdub3JlIFZWLTk5OTk8L3A-PHA-VGhlIGNyYW5lIGlzIG9uIHNpdGUuPC9wPjwvYm9keT48L2h0bWw-"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
