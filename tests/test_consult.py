@@ -43,7 +43,10 @@ def test_consult_without_project_does_not_fetch_context(monkeypatch):
         )
 
     assert response.status_code == 200
-    assert response.json() == {"reply": "hello", "proposed_state_changes": None}
+    body = response.json()
+    assert body["reply"] == "hello"
+    assert body["proposed_state_changes"] is None
+    assert body["options"] == []
     assert captured["system"] == SYSTEM_PROMPT
     assert captured["messages"][0] == {"role": "user", "content": "earlier"}
     assert captured["messages"][1] == {"role": "assistant", "content": "ack"}
@@ -69,7 +72,9 @@ def test_consult_with_project_keeps_response_shape(monkeypatch):
         response = client.post("/consult", json={"project_id": "prj_1", "message": "Update it"})
 
     assert response.status_code == 200
-    assert response.json() == {"reply": "noted", "proposed_state_changes": {"problem": "pricing"}}
+    body = response.json()
+    assert body["reply"] == "noted"
+    assert body["proposed_state_changes"] == {"problem": "pricing"}
     user_text = captured["messages"][-1]["content"]
     assert "CURRENT PROJECT STATE" in user_text
     assert "pricing" in user_text
@@ -87,7 +92,10 @@ def test_consult_plain_text_when_model_does_not_return_json(monkeypatch):
         response = client.post("/consult", json={"message": "Hi"})
 
     assert response.status_code == 200
-    assert response.json() == {"reply": "just text", "proposed_state_changes": None}
+    body = response.json()
+    assert body["reply"] == "just text"
+    assert body["proposed_state_changes"] is None
+    assert body["options"] == []
 
 
 def test_consult_response_shape_is_unchanged_for_a_browser_origin(monkeypatch):
@@ -104,7 +112,9 @@ def test_consult_response_shape_is_unchanged_for_a_browser_origin(monkeypatch):
         )
 
     assert response.status_code == 200
-    assert response.json() == {"reply": "hello", "proposed_state_changes": None}
+    body = response.json()
+    assert body["reply"] == "hello"
+    assert body["proposed_state_changes"] is None
     assert response.headers["access-control-allow-origin"] == "https://vinverse.ai"
 
 

@@ -20,6 +20,9 @@ APPLICATION_ROUTES = {
     ("get", "/v1/projects/{project_id}/emails"): "List mail for a project",
     ("post", "/v1/emails/sync"): "Read new mail once",
     ("post", "/v1/emails/{message_id}/assign"): "Assign an email to a project",
+    ("post", "/v1/projects/{project_id}/bidders/search"): "Search for local providers",
+    ("get", "/v1/projects/{project_id}/bidders"): "List saved providers",
+    ("post", "/v1/projects/{project_id}/bidders/outreach"): "Hold outreach email",
 }
 
 FRAMEWORK_ROUTES = {"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}
@@ -33,6 +36,9 @@ ERROR_CODES = {
     ("get", "/v1/projects/{project_id}/emails"): {400, 503},
     ("post", "/v1/emails/sync"): {503},
     ("post", "/v1/emails/{message_id}/assign"): {400, 404, 503},
+    ("post", "/v1/projects/{project_id}/bidders/search"): {400},
+    ("get", "/v1/projects/{project_id}/bidders"): {400},
+    ("post", "/v1/projects/{project_id}/bidders/outreach"): {400, 404},
 }
 
 

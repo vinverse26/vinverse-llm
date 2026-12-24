@@ -9,10 +9,12 @@ from typing import Any, Dict, List, Literal, Optional
 from fastapi import FastAPI, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from .consultant.plan import Facts, plan_turn
 from .cors import add_cors
 from .gateway import GatewayRequest, GatewayResponse, handle_gateway
 from .http_errors import error_responses
 from .mail.routes import router as mail_router
+from .outreach.routes import router as outreach_router
 from .mail.service import build_mail_service
 from .mcp_client import fetch_project_context
 from .model_router import call_model
@@ -56,10 +58,15 @@ app = FastAPI(
             "name": "projects-mail",
             "description": "Read-only projects@vinverse.ai mailbox. Stays disabled until a service-account key is configured.",
         },
+        {
+            "name": "outreach",
+            "description": "Find local providers and hold quote emails. This service does not send mail.",
+        },
     ],
 )
 add_cors(app)
 app.include_router(mail_router)
+app.include_router(outreach_router)
 
 
 class ConsultRequest(BaseModel):
@@ -93,6 +100,13 @@ class ConsultRequest(BaseModel):
     )
 
 
+class ConsultOption(BaseModel):
+    """Clickable choice. Send `label` as the next user message."""
+
+    id: str
+    label: str
+
+
 class ConsultResponse(BaseModel):
     """Reply text, plus state changes the model proposed. Changes are not applied here."""
 
@@ -100,18 +114,28 @@ class ConsultResponse(BaseModel):
         json_schema_extra={
             "examples": [
                 {
-                    "reply": "Start with the pricing decision.",
+                    "reply": "Do you want to do this yourself, or hire someone? Asking so I follow the path you want.",
                     "proposed_state_changes": None,
+                    "options": [
+                        {"id": "diy", "label": "I'll do it myself"},
+                        {"id": "hire", "label": "Hire someone"},
+                    ],
+                    "why": "DIY and hiring need different next steps.",
                 }
             ]
         }
     )
 
-    reply: str = Field(description="Text to show the user.")
+    reply: str = Field(description="Text to show the user. Questions include a short why.")
     proposed_state_changes: Optional[Any] = Field(
         None,
         description="State changes parsed from the model JSON, or null when the model proposed none.",
     )
+    options: list[ConsultOption] = Field(
+        default_factory=list,
+        description="Buttons for the UI. Empty when the reply does not ask for a choice.",
+    )
+    why: Optional[str] = Field(None, description="Why the consultant asked. Also written into reply.")
 
 
 class HealthResponse(BaseModel):
@@ -140,6 +164,16 @@ async def consult(payload: ConsultRequest):
     `max_tokens` is fixed at 1500 and the model comes from `ANTHROPIC_MODEL`.
     A 422 means the JSON body failed validation. Try the example body in Swagger.
     """
+    prior = [item.get("content", "") for item in payload.history if item.get("role") == "user" and item.get("content")]
+    turn = plan_turn(payload.message, prior, Facts())
+    if turn is not None:
+        return ConsultResponse(
+            reply=turn.reply,
+            proposed_state_changes=None,
+            options=[ConsultOption(id=option.id, label=option.label) for option in turn.options],
+            why=turn.why,
+        )
+
     context_block = ""
     if payload.project_id:
         context = await fetch_project_context(payload.project_id)
@@ -153,7 +187,17 @@ async def consult(payload: ConsultRequest):
 
     raw_text = await call_model(SYSTEM_PROMPT, messages)
     result = extract_json(raw_text)
-    return ConsultResponse(reply=result.get("reply", raw_text), proposed_state_changes=result.get("proposed_state_changes"))
+    options = []
+    for item in result.get("options") or []:
+        if isinstance(item, dict) and item.get("id") and item.get("label"):
+            options.append(ConsultOption(id=str(item["id"]), label=str(item["label"])))
+    why = result.get("why") if isinstance(result.get("why"), str) else None
+    return ConsultResponse(
+        reply=result.get("reply", raw_text),
+        proposed_state_changes=result.get("proposed_state_changes"),
+        options=options,
+        why=why,
+    )
 
 
 @app.post(

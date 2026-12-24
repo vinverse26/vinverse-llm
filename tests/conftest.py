@@ -18,4 +18,8 @@ os.environ.setdefault(
     f"/tmp/vinverse-projects-mail-pytest-{os.getpid()}.json",
 )
 os.environ["GOOGLE_PROJECTS_MAIL_POLL"] = "false"
+os.environ.setdefault(
+    "OUTREACH_STORE_PATH",
+    f"/tmp/vinverse-outreach-pytest-{os.getpid()}.json",
+)
 os.environ.setdefault("GOOGLE_PROJECTS_MAIL_POLL_SECONDS", "3600")

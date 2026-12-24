@@ -231,7 +231,7 @@ def test_docs_and_openapi_list_the_gateway():
     ):
         assert name in body
     consult = schema["components"]["schemas"]["ConsultResponse"]["properties"]
-    assert set(consult) == {"reply", "proposed_state_changes"}
+    assert set(consult) == {"reply", "proposed_state_changes", "options", "why"}
 
 
 @pytest.mark.parametrize(
@@ -778,7 +778,8 @@ def test_ui_origin_streams_without_mcp_tools(monkeypatch, origin, vinverse):
 
     kwargs = fake.messages.streamed[0]
     assert kwargs["model"] == "claude-haiku-5-5"
-    assert kwargs["system"] == CONSULTANT_SYSTEM
+    assert kwargs["system"].startswith(CONSULTANT_SYSTEM)
+    assert "Do not ask why they want the work" in kwargs["system"]
     assert "prj_1" not in kwargs["system"]
     assert "tools" not in kwargs
     assert fake.messages.created == []

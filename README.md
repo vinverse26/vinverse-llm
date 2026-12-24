@@ -105,9 +105,37 @@ With `stream: true` the response is `text/event-stream`. It starts with `vinvers
 
 The UI at `http://localhost:5173` (and `http://127.0.0.1:5173`), `https://vinverse.ai`, and `https://www.vinverse.ai` can call `POST /v1/messages` directly. `OPTIONS` preflight allows `POST` with `Content-Type: application/json` and whatever headers the browser asks to send. The response echoes that origin in `Access-Control-Allow-Origin` and sets `Access-Control-Allow-Credentials: true`, including on a streamed body and on a validation error. Any other origin is rejected at preflight. `CORS_ORIGINS` adds origins; it does not remove these four. It is read when the process starts.
 
-`POST /consult` is the same handler as before. A browser `Origin` only adds the CORS headers above; the JSON body is unchanged.
+`POST /consult` still makes one Claude call when the question is not a standard triage step. The JSON body keeps `reply` and `proposed_state_changes`, and adds `options` and `why`. A browser `Origin` also adds the CORS headers above.
 
-Send the Master Consultant instruction and the project context in the top-level `system` field (a string, or a list of `{ "type": "text", "text": "..." }` blocks). With MCP tools off, that field is forwarded as written. `model`, `max_tokens`, and `messages` are required. The chat model to send is `claude-haiku-5-5`.
+Send the Master Consultant instruction in the top-level `system` field (a string, or a list of `{ "type": "text", "text": "..." }` blocks). On a platform UI origin the service appends the terse consultant rules to that text. `model`, `max_tokens`, and `messages` are required. The chat model to send is `claude-haiku-5-5`.
+
+### Consultant turns
+
+A request from a platform UI origin, or with `vinverse.consultant` true, triages before calling Claude. The user drives. The service does not ask what is driving the project. For work the user could do or hire, the first question is that choice, with a short why in the same sentence. Whole jobs a contractor could see on Street View (all the gutters, an entire roof) ask for the address instead of measurements. Partial jobs ask for pictures of that part. Facts already in the conversation or in `vinverse.project_context` are not asked again.
+
+Store those facts in the UI project record (today that is browser localStorage) and send them on every request:
+
+```json
+"vinverse": {
+  "project_id": "VV-1042",
+  "project_context": {
+    "summary": "install gutters on the entire roof",
+    "delivery": "hire",
+    "address": "100 Main Street",
+    "scope": "entire",
+    "service": "gutter installation",
+    "pictures": []
+  }
+}
+```
+
+The orchestrator is not the store for those facts. Phase 1 projects live in the browser, and this service only sees what the request carries.
+
+Clickable choices are `vinverse.options`: `[{"id": "hire", "label": "Hire someone"}]`. The UI should render one button per item and send `label` as the next user message. The same list is on `POST /consult` as `options`. `vinverse.why` repeats the reason already written into the reply.
+
+Token counts are `vinverse.usage`: `input_tokens`, `output_tokens`, `model`, `cost_usd`, and `source` (`triage` or `model`). `cost_usd` is null unless `ANTHROPIC_MODEL_PRICES` includes that model id as USD per million input and output tokens. This repo does not ship a price list. A stream emits `vinverse.usage` and, when there are buttons, `vinverse.options`, then text deltas of the reply only, then `vinverse.message`.
+
+When the user has chosen to hire and an address is known, the next step can be `search_bidders`. `POST /v1/projects/VV-1042/bidders/search` stores links and does not email anyone. It stays empty until `PROVIDER_SEARCH_URL` points at an HTTP search that returns `{ "providers": [{ "name", "url" }] }`. After the user picks all, 5, or 10, `POST /v1/projects/VV-1042/bidders/outreach` holds the emails. The project id is in the subject and the body. Nothing is sent: delegation is `gmail.readonly` only, and sending needs `https://www.googleapis.com/auth/gmail.send` plus `GOOGLE_PROJECTS_MAIL_SEND=true`.
 
 ```json
 {

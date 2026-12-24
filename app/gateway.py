@@ -207,6 +207,20 @@ class SystemTextBlock(BaseModel):
     cache_control: Optional[CacheControl] = None
 
 
+class ProjectContext(BaseModel):
+    """Durable project facts. The UI should store these and send them back on each request."""
+
+    summary: Optional[str] = Field(None, description="The user's goal in their words.")
+    delivery: Optional[Literal["diy", "hire"]] = Field(None, description="Whether the user will do the work or hire.")
+    address: Optional[str] = Field(None, description="Property address, once the user has given it.")
+    scope: Optional[Literal["entire", "partial"]] = Field(
+        None,
+        description="entire when the whole visible job is in scope. partial when only a section is.",
+    )
+    service: Optional[str] = Field(None, description="Short name of the work, such as gutter installation.")
+    pictures: list[str] = Field(default_factory=list, description="Filenames the user already uploaded.")
+
+
 class GatewayOptions(BaseModel):
     """Controls that are not part of the Anthropic Messages API."""
 
@@ -231,7 +245,21 @@ class GatewayOptions(BaseModel):
     )
     project_id: Optional[str] = Field(
         None,
-        description="Optional hint added to the system prompt so project tools get the right project_id. Not injected into tool arguments.",
+        description="Optional hint added to the system prompt so project tools get the right project_id. Not injected into tool arguments. Outreach mail puts this id in the subject and the body; use a VV-1042 style id so replies attribute.",
+    )
+    consultant: Optional[bool] = Field(
+        None,
+        description=(
+            "Master Consultant triage. Null means on for platform UI origins and off otherwise. "
+            "True forces it. False keeps a raw Claude call."
+        ),
+    )
+    project_context: Optional["ProjectContext"] = Field(
+        None,
+        description=(
+            "Facts the UI already stored for this project. Send this on every chat request. "
+            "The service will not ask again for delivery, address, scope, or pictures that are set here."
+        ),
     )
 
 
@@ -374,6 +402,23 @@ class ToolCallTrace(BaseModel):
     input: dict[str, Any] = Field(default_factory=dict)
 
 
+class ChatOption(BaseModel):
+    """One clickable choice. The UI should send `label` as the next user message."""
+
+    id: str = Field(description="Stable id, for example hire or outreach_5.")
+    label: str = Field(description="Button text.")
+
+
+class TokenReport(BaseModel):
+    """Token counts for the UI. cost_usd is null unless ANTHROPIC_MODEL_PRICES prices this model."""
+
+    input_tokens: int
+    output_tokens: int
+    model: Optional[str] = None
+    cost_usd: Optional[float] = Field(None, description="USD estimate from ANTHROPIC_MODEL_PRICES. Null when that model is not priced.")
+    source: Literal["model", "triage"] = Field(description="triage means no model call. model means Claude's reported usage.")
+
+
 class VinverseTrace(BaseModel):
     steps: int = Field(description="Number of Claude calls made for this request.")
     tools_offered: list[str] = Field(description="Tool names Claude was allowed to choose from, MCP catalog first.")
@@ -384,6 +429,16 @@ class VinverseTrace(BaseModel):
     )
     usage_total: dict[str, Any] = Field(description="Token usage summed across every Claude call in the loop.")
     api_version: str = Field(description="Anthropic API version used for the model calls.")
+    options: list[ChatOption] = Field(
+        default_factory=list,
+        description="Clickable choices. Empty when the reply does not ask the user to pick.",
+    )
+    why: Optional[str] = Field(None, description="Why the consultant asked, also included in the reply text.")
+    next_step: Optional[str] = Field(
+        None,
+        description="ask_delivery, ask_address, ask_pictures, search_bidders, offer_outreach, or confirm_outreach.",
+    )
+    usage: Optional[TokenReport] = Field(None, description="Counts for this response, plus cost when the model is priced.")
 
 
 class GatewayResponse(BaseModel):
@@ -565,6 +620,16 @@ def _public_message(message: Any) -> dict[str, Any]:
     return data
 
 
+def _text_from_content(content: Any) -> str:
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "text":
+            parts.append(str(block.get("text") or ""))
+    return "".join(parts)
+
+
 def _tool_uses(content: Any) -> list[dict]:
     if not isinstance(content, list):
         return []
@@ -598,7 +663,42 @@ async def run_gateway(
     mcp_tools: Optional[list[dict]],
     model_client: AnthropicModelClient,
     emit=None,
+    origin: str | None = None,
 ) -> dict[str, Any]:
+    from .consultant.behavior import augment_system
+    from .consultant.reply import (
+        consultant_enabled,
+        facts_from_request,
+        parse_model_reply,
+        planned_turn,
+        triage_message,
+    )
+    from .consultant.usage import usage_from_message
+    from .outreach.flow import resolve_turn
+
+    consultant = consultant_enabled(payload, origin)
+    if consultant:
+        turn = planned_turn(payload)
+        if turn is not None:
+            turn = resolve_turn(turn, payload.vinverse.project_id, payload)
+            message = triage_message(payload.model, turn, CURRENT_API_VERSION)
+            if emit is not None:
+                await emit("vinverse.tools", {"tools": []})
+                await emit("vinverse.usage", message["vinverse"]["usage"])
+                if message["vinverse"]["options"]:
+                    await emit("vinverse.options", {"options": message["vinverse"]["options"]})
+                await emit(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "text_delta", "text": turn.reply},
+                    },
+                )
+            return message
+        payload = payload.model_copy(deep=True)
+        payload.system = augment_system(payload.system, facts_from_request(payload))
+
     merged, executable = prepare_tools(payload, mcp_tools)
     params, api_version = build_create_params(payload, merged)
 
@@ -610,6 +710,16 @@ async def run_gateway(
     last_public: Optional[dict[str, Any]] = None
     executed_rounds = 0
     max_steps = payload.vinverse.max_steps
+    buffered_deltas: list[dict] = []
+
+    async def consulting_emit(event: str, data: dict) -> None:
+        if event == "content_block_delta":
+            buffered_deltas.append(data)
+            return
+        if emit is not None:
+            await emit(event, data)
+
+    model_emit = consulting_emit if consultant and emit is not None else emit
 
     if emit is not None:
         await emit("vinverse.tools", {"tools": [tool.get("name") for tool in merged if tool.get("name")]})
@@ -622,7 +732,7 @@ async def run_gateway(
             break
         steps += 1
         call_params = {**params, "messages": messages}
-        message = await model_client.complete(call_params, emit=emit)
+        message = await model_client.complete(call_params, emit=model_emit)
         last_public = _public_message(message)
         _add_usage(usage_total, last_public.get("usage") or {})
         content = last_public.get("content") or []
@@ -674,6 +784,26 @@ async def run_gateway(
         raise HTTPException(status_code=502, detail="Claude returned no message")
 
     offered = [tool.get("name") for tool in merged if tool.get("name")]
+    options: list[dict] = []
+    why = None
+    if consultant:
+        text = _text_from_content(last_public.get("content"))
+        reply, options, why = parse_model_reply(text)
+        if reply != text:
+            last_public["content"] = [{"type": "text", "text": reply}]
+            if emit is not None:
+                await emit(
+                    "content_block_delta",
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": reply}},
+                )
+        elif emit is not None:
+            for data in buffered_deltas:
+                await emit("content_block_delta", data)
+    elif emit is not None:
+        for data in buffered_deltas:
+            await emit("content_block_delta", data)
+
+    usage = usage_from_message(usage_total, payload.model)
     last_public["vinverse"] = {
         "steps": steps,
         "tools_offered": offered,
@@ -681,7 +811,15 @@ async def run_gateway(
         "stopped_reason": stopped_reason,
         "usage_total": usage_total,
         "api_version": api_version,
+        "options": options,
+        "why": why,
+        "next_step": None,
+        "usage": usage,
     }
+    if emit is not None:
+        await emit("vinverse.usage", usage)
+        if options:
+            await emit("vinverse.options", {"options": options})
     log.info(
         "gateway steps=%s tools_offered=%s tool_calls=%s stopped=%s",
         steps,
@@ -701,6 +839,7 @@ async def iter_gateway_sse(
     payload: GatewayRequest,
     mcp_tools: Optional[list[dict]],
     model_client: AnthropicModelClient,
+    origin: str | None = None,
 ) -> AsyncIterator[str]:
     queue: asyncio.Queue = asyncio.Queue()
 
@@ -709,7 +848,7 @@ async def iter_gateway_sse(
 
     async def runner() -> None:
         try:
-            result = await run_gateway(payload, mcp_tools, model_client, emit=emit)
+            result = await run_gateway(payload, mcp_tools, model_client, emit=emit, origin=origin)
             await queue.put(("done", result))
         except Exception as exc:  # noqa: BLE001 — translated into an SSE error event
             await queue.put(("error", exc))
@@ -784,7 +923,7 @@ async def handle_gateway(payload: GatewayRequest, origin: str | None = None):
     model_client = AnthropicModelClient(client)
     if payload.stream:
         return StreamingResponse(
-            iter_gateway_sse(payload, mcp_tools, model_client),
+            iter_gateway_sse(payload, mcp_tools, model_client, origin=origin),
             media_type="text/event-stream",
             headers={
                 # no-transform asks proxies not to compress or buffer the event stream.
@@ -793,7 +932,7 @@ async def handle_gateway(payload: GatewayRequest, origin: str | None = None):
             },
         )
     try:
-        return await run_gateway(payload, mcp_tools, model_client)
+        return await run_gateway(payload, mcp_tools, model_client, origin=origin)
     except APIStatusError as exc:
         raise HTTPException(status_code=exc.status_code, detail=_api_error_detail(exc)) from exc
     except APIConnectionError as exc:
