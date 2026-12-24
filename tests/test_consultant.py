@@ -16,7 +16,8 @@ from app.consultant.plan import Facts, plan_turn
 from app.consultant.usage import estimate_cost_usd
 from app.main import app
 from app.outreach.mail import SEND_SCOPE, build_drafts
-from app.outreach.search import MISSING, Provider, SearchResult
+from app.outreach.search import Provider, SearchResult
+from app.outreach.web_search import NO_KEY, WEB_SEARCH_TOOL_TYPE, providers_from_message
 
 GUTTER = "i would like to install gutters on the entire roof"
 
@@ -177,9 +178,11 @@ def test_stream_triage_emits_reply_options_and_usage(monkeypatch):
     assert final["vinverse"]["usage"]["output_tokens"] == 0
 
 
-def test_search_without_a_provider_is_reported_and_not_contacted(monkeypatch):
+def test_search_without_a_key_is_reported_and_not_contacted(monkeypatch):
     monkeypatch.delenv("PROVIDER_SEARCH_URL", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     with TestClient(app) as client:
+        client.app.state.provider_search = None
         response = client.post(
             "/v1/projects/VV-1042/bidders/search",
             json={"service": "gutter installation", "address": "100 Main Street"},
@@ -187,9 +190,9 @@ def test_search_without_a_provider_is_reported_and_not_contacted(monkeypatch):
     assert response.status_code == 200
     body = response.json()
     assert body["available"] is False
-    assert "PROVIDER_SEARCH_URL" in body["reason"]
+    assert "ANTHROPIC_API_KEY" in body["reason"]
     assert body["providers"] == []
-    assert MISSING in body["reason"]
+    assert NO_KEY in body["reason"]
 
 
 def test_outreach_holds_drafts_and_never_sends(monkeypatch, tmp_path):
@@ -241,6 +244,144 @@ def test_outreach_holds_drafts_and_never_sends(monkeypatch, tmp_path):
     assert "content_base64" not in json.dumps(draft)
     assert draft["attachments"][0]["filename"] == "front.jpg"
     assert "gmail" not in json.dumps(body).lower() or "gmail.send" in body["reason"]
+
+
+def test_web_search_keeps_only_links_from_the_results():
+    message = {
+        "content": [
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "toolu_search",
+                "content": [
+                    {
+                        "type": "web_search_result",
+                        "title": "Ada Gutters",
+                        "url": "https://ada.example/gutters",
+                        "page_age": None,
+                        "encrypted_content": "hidden",
+                    },
+                    {
+                        "type": "web_search_result",
+                        "title": "Best gutters near you",
+                        "url": "https://www.google.com/search?q=gutters",
+                        "page_age": None,
+                        "encrypted_content": "hidden",
+                    },
+                ],
+            },
+            {
+                "type": "text",
+                "text": json.dumps(
+                    {
+                        "providers": [
+                            {
+                                "name": "Ada Gutters",
+                                "url": "https://ada.example/gutters",
+                                "phone": "(512) 555-0100",
+                                "email": "quotes@ada.example",
+                                "area": "Austin",
+                                "summary": "Installs gutters in Austin.",
+                            },
+                            {
+                                "name": "Invented Co",
+                                "url": "https://invented.example",
+                                "phone": "(512) 555-0199",
+                                "email": "hi@invented.example",
+                                "area": "Austin",
+                                "summary": "Not in the results.",
+                            },
+                        ]
+                    }
+                ),
+            },
+        ]
+    }
+    providers = providers_from_message(message, limit=5)
+    assert len(providers) == 1
+    assert providers[0].name == "Ada Gutters"
+    assert providers[0].url == "https://ada.example/gutters"
+    assert providers[0].email == "quotes@ada.example"
+    assert providers[0].phone == "(512) 555-0100"
+    assert all(item.url != "https://invented.example" for item in providers)
+
+
+def test_web_search_request_uses_haiku_and_the_search_tool():
+    calls = []
+
+    class Messages:
+        def create(self, **kwargs):
+            calls.append(kwargs)
+            return {
+                "stop_reason": "end_turn",
+                "content": [
+                    {
+                        "type": "web_search_tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [
+                            {
+                                "type": "web_search_result",
+                                "title": "Bea Roofing",
+                                "url": "https://bea.example",
+                                "encrypted_content": "x",
+                            }
+                        ],
+                    },
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {
+                                "providers": [
+                                    {
+                                        "name": "Bea Roofing",
+                                        "url": "https://bea.example/",
+                                        "phone": None,
+                                        "email": "not-an-email",
+                                        "area": "Austin",
+                                        "summary": "Roofs in Austin.",
+                                    }
+                                ]
+                            }
+                        ),
+                    },
+                ],
+            }
+
+    class Client:
+        messages = Messages()
+
+    from app.outreach.web_search import claude_web_search
+
+    result = claude_web_search(service="roof work", address="100 Main Street", limit=3, client=Client())
+    assert calls[0]["model"] == "claude-haiku-5-5"
+    assert calls[0]["tools"] == [{"type": WEB_SEARCH_TOOL_TYPE, "name": "web_search", "max_uses": 5}]
+    assert result.available is True
+    assert result.providers[0].name == "Bea Roofing"
+    assert result.providers[0].email is None
+    assert result.providers[0].url == "https://bea.example"
+
+
+def test_provider_search_url_overrides_web_search(monkeypatch):
+    monkeypatch.setenv("PROVIDER_SEARCH_URL", "https://search.example/providers")
+
+    def fake_get(url, params, timeout):
+        assert url == "https://search.example/providers"
+        assert params["service"] == "gutter installation"
+
+        class Response:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return {"providers": [{"name": "Ada Gutters", "url": "https://ada.example", "email": "a@ada.example"}]}
+
+        return Response()
+
+    monkeypatch.setattr("app.outreach.search.httpx.get", fake_get)
+    from app.outreach.search import ConfiguredProviderSearch
+
+    result = ConfiguredProviderSearch().search(service="gutter installation", address="100 Main Street", limit=5)
+    assert result.available is True
+    assert result.providers[0].email == "a@ada.example"
 
 
 def test_draft_subject_and_body_both_carry_the_project_id():

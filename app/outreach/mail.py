@@ -92,7 +92,7 @@ def build_drafts(
     for provider in providers:
         drafts.append(
             {
-                "to": provider.get("url") or "",
+                "to": provider.get("email") or "",
                 "provider_name": provider.get("name") or "",
                 "subject": subject,
                 "body": body,

@@ -1,9 +1,8 @@
 """Provider search.
 
-The gateway does not ship a web-search client. Set PROVIDER_SEARCH_URL to an
-HTTP endpoint that accepts query parameters `service`, `address`, and `limit`
-and returns JSON `{"providers": [{"name", "url", "phone", "area", "summary"}]}`.
-Until that is set, search reports itself unavailable and stores nothing.
+PROVIDER_SEARCH_URL, when set, is an HTTP override. Otherwise search uses
+Claude web search with ANTHROPIC_API_KEY and claude-haiku-5-5. Results are
+businesses whose links came back from that search. Nothing is contacted.
 """
 
 from __future__ import annotations
@@ -15,10 +14,6 @@ from typing import Protocol
 import httpx
 
 SEARCH_URL = "PROVIDER_SEARCH_URL"
-MISSING = (
-    "Set PROVIDER_SEARCH_URL to an HTTP search endpoint. "
-    "It must accept service, address, and limit, and return JSON providers with name and url."
-)
 
 
 @dataclass
@@ -26,6 +21,7 @@ class Provider:
     name: str
     url: str
     phone: str | None = None
+    email: str | None = None
     area: str | None = None
     summary: str | None = None
 
@@ -34,6 +30,7 @@ class Provider:
             "name": self.name,
             "url": self.url,
             "phone": self.phone,
+            "email": self.email,
             "area": self.area,
             "summary": self.summary,
         }
@@ -52,12 +49,14 @@ class ProviderSearch(Protocol):
 
 
 class ConfiguredProviderSearch:
-    """Call PROVIDER_SEARCH_URL when it is set. Otherwise report the gap."""
+    """Use PROVIDER_SEARCH_URL when set. Otherwise search the web with Claude."""
 
     def search(self, *, service: str, address: str, limit: int) -> SearchResult:
         endpoint = os.getenv(SEARCH_URL, "").strip()
         if not endpoint:
-            return SearchResult(available=False, reason=MISSING, providers=[])
+            from .web_search import claude_web_search
+
+            return claude_web_search(service=service, address=address, limit=limit)
         try:
             response = httpx.get(
                 endpoint,
@@ -79,6 +78,7 @@ class ConfiguredProviderSearch:
                     name=name,
                     url=url,
                     phone=(item.get("phone") or None),
+                    email=(item.get("email") or None),
                     area=(item.get("area") or None),
                     summary=(item.get("summary") or None),
                 )

@@ -24,7 +24,8 @@ _NO_PROVIDERS = (404, "No providers are saved for this project. Search before pr
 class ProviderOut(BaseModel):
     name: str = Field(description="Company or person name.")
     url: str = Field(description="Web link. This is also where a held draft is addressed until a real email is known.")
-    phone: str | None = None
+    phone: str | None = Field(None, description="Public phone from the search result, or null.")
+    email: str | None = Field(None, description="Public email from the search result, or null. Outreach uses this as the recipient.")
     area: str | None = None
     summary: str | None = None
 
@@ -44,7 +45,7 @@ class SearchBody(BaseModel):
 
 
 class SearchResponse(BaseModel):
-    available: bool = Field(description="False when no search endpoint is configured.")
+    available: bool = Field(description="False when web search could not run.")
     reason: str | None = Field(None, description="Why search did not run, or null when it did.")
     providers: list[ProviderOut]
 
@@ -137,8 +138,9 @@ def search_bidders(
 ) -> SearchResponse:
     """Look up providers for this project and store their links.
 
-    Does not email anyone. When PROVIDER_SEARCH_URL is unset, available is
-    false and the reason says what to configure.
+    Uses Claude web search with ANTHROPIC_API_KEY unless PROVIDER_SEARCH_URL
+    is set. Does not email anyone. A provider is kept only when its link was
+    in the search results.
     """
     canonical = _project_or_400(project_id)
     result = get_search(request).search(service=body.service, address=body.address, limit=body.limit)
