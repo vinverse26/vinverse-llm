@@ -70,11 +70,21 @@ class FakeStream:
             if isinstance(block, dict) and block.get("type") == "text":
                 text = block.get("text", "")
                 break
+        # Two deltas when the text is long enough, so tests can show a fetch
+        # reader receives the answer in more than one frame.
+        if len(text) > 1:
+            mid = len(text) // 2
+            parts = [text[:mid], text[mid:]]
+        elif text:
+            parts = [text]
+        else:
+            parts = []
         self._events = [
             FakeEvent(
                 "content_block_delta",
-                {"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}},
+                {"type": "content_block_delta", "index": index, "delta": {"type": "text_delta", "text": part}},
             )
+            for index, part in enumerate(parts)
         ]
         self._index = 0
         return self
@@ -221,7 +231,7 @@ def test_docs_and_openapi_list_the_gateway():
     ):
         assert name in body
     consult = schema["components"]["schemas"]["ConsultResponse"]["properties"]
-    assert set(consult) == {"reply", "proposed_state_changes"}
+    assert set(consult) == {"reply", "proposed_state_changes", "options", "why"}
 
 
 @pytest.mark.parametrize(
@@ -626,3 +636,202 @@ def test_streaming_emits_tool_events_then_the_final_message(monkeypatch):
     assert data["content"][0]["text"] == "Streamed answer."
     assert data["vinverse"]["tool_calls"][0]["name"] == "get_document"
     assert "sk-ant" not in body
+
+
+UI_ORIGINS = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "https://vinverse.ai",
+    "https://www.vinverse.ai",
+)
+
+CONSULTANT_SYSTEM = "You are the Master Consultant.\n\nPROJECT CONTEXT:\nproblem: pricing"
+
+
+def parse_sse(body: str):
+    """Split an SSE body the way a fetch reader does: one record per blank line."""
+    events = []
+    for block in body.split("\n\n"):
+        if not block.strip():
+            continue
+        event_name = None
+        data_lines = []
+        for line in block.split("\n"):
+            if line.startswith("event:"):
+                event_name = line.split(":", 1)[1].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line.split(":", 1)[1].lstrip())
+        payload = json.loads("\n".join(data_lines)) if data_lines else None
+        events.append((event_name, payload))
+    return events
+
+
+def test_cors_origins_env_adds_origins_without_removing_the_ui(monkeypatch):
+    monkeypatch.setenv("CORS_ORIGINS", "https://staging.vinverse.ai, https://vinverse.ai")
+    from app.cors import allowed_origins
+
+    origins = allowed_origins()
+    for origin in UI_ORIGINS:
+        assert origin in origins
+    assert origins.count("https://vinverse.ai") == 1
+    assert "https://staging.vinverse.ai" in origins
+
+
+@pytest.mark.parametrize("origin", UI_ORIGINS)
+def test_preflight_allows_ui_post(origin):
+    with _client() as client:
+        response = client.options(
+            "/v1/messages",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type, accept",
+            },
+        )
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == origin
+    assert response.headers["access-control-allow-credentials"] == "true"
+    assert "POST" in response.headers["access-control-allow-methods"]
+    allow_headers = response.headers["access-control-allow-headers"].lower()
+    assert "content-type" in allow_headers
+    assert "accept" in allow_headers
+    assert response.headers["vary"] == "Origin"
+
+
+def test_preflight_rejects_an_unknown_origin():
+    with _client() as client:
+        response = client.options(
+            "/v1/messages",
+            headers={
+                "Origin": "https://evil.example",
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type",
+            },
+        )
+    assert response.status_code == 400
+    assert "access-control-allow-origin" not in response.headers
+
+
+@pytest.mark.parametrize("origin", UI_ORIGINS)
+def test_validation_error_is_readable_from_the_ui(origin):
+    with _client() as client:
+        response = client.post("/v1/messages", json={}, headers={"Origin": origin})
+    assert response.status_code == 422
+    assert response.headers["access-control-allow-origin"] == origin
+    assert response.headers["access-control-allow-credentials"] == "true"
+
+
+def test_default_without_a_browser_origin_still_lists_mcp_tools(monkeypatch):
+    install_claude(monkeypatch, [final_text("Server default.")])
+    session = install_mcp(monkeypatch)
+    with _client() as client:
+        response = client.post(
+            "/v1/messages",
+            json={
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 200,
+                "messages": [{"role": "user", "content": "Hi"}],
+            },
+        )
+    assert response.status_code == 200
+    offered = response.json()["vinverse"]["tools_offered"]
+    assert "deploy_app" in offered
+    assert session.calls == []
+
+
+@pytest.mark.parametrize(
+    ("origin", "vinverse"),
+    [
+        ("https://vinverse.ai", None),
+        ("https://www.vinverse.ai", {"use_mcp_tools": True, "project_id": "prj_1"}),
+        ("http://localhost:5173", {"use_mcp_tools": False}),
+        ("http://127.0.0.1:5173", {"use_mcp_tools": True}),
+    ],
+)
+def test_ui_origin_streams_without_mcp_tools(monkeypatch, origin, vinverse):
+    fake = install_claude(monkeypatch, [final_text("Decide on price.")])
+
+    async def refuse_list():
+        raise AssertionError("a UI origin must not list MCP tools")
+
+    monkeypatch.setattr("app.gateway.list_mcp_tools", refuse_list)
+
+    body = {
+        "model": "claude-haiku-5-5",
+        "max_tokens": 1024,
+        "stream": True,
+        "system": CONSULTANT_SYSTEM,
+        "messages": [{"role": "user", "content": "What should we decide?"}],
+    }
+    if vinverse is not None:
+        body["vinverse"] = vinverse
+
+    with _client() as client:
+        response = client.post("/v1/messages", json=body, headers={"Origin": origin})
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.headers["access-control-allow-origin"] == origin
+    assert response.headers["access-control-allow-credentials"] == "true"
+    assert response.headers["cache-control"] == "no-cache, no-transform"
+    assert response.headers["x-accel-buffering"] == "no"
+
+    kwargs = fake.messages.streamed[0]
+    assert kwargs["model"] == "claude-haiku-5-5"
+    assert kwargs["system"].startswith(CONSULTANT_SYSTEM)
+    assert "Do not ask why they want the work" in kwargs["system"]
+    assert "prj_1" not in kwargs["system"]
+    assert "tools" not in kwargs
+    assert fake.messages.created == []
+
+    events = parse_sse(response.text)
+    names = [name for name, _ in events]
+    assert names[0] == "vinverse.tools"
+    assert events[0][1] == {"tools": []}
+    assert "vinverse.tool_result" not in names
+    assert names[-1] == "vinverse.message"
+    deltas = [
+        payload["delta"]["text"]
+        for name, payload in events
+        if name == "content_block_delta" and payload["delta"]["type"] == "text_delta"
+    ]
+    assert "".join(deltas) == "Decide on price."
+    assert len(deltas) == 2
+    final = events[-1][1]
+    assert final["content"][0]["text"] == "Decide on price."
+    assert final["vinverse"]["tools_offered"] == []
+    assert final["vinverse"]["tool_calls"] == []
+    assert "sk-ant" not in response.text
+
+
+def test_stream_frames_are_yielded_separately(monkeypatch):
+    install_claude(monkeypatch, [final_text("Hello there")])
+    from app.gateway import AnthropicModelClient, GatewayRequest, get_anthropic_client, iter_gateway_sse
+
+    payload = GatewayRequest.model_validate(
+        base_payload(
+            model="claude-haiku-5-5",
+            stream=True,
+            system=CONSULTANT_SYSTEM,
+            messages=[{"role": "user", "content": "Hello"}],
+        )
+    )
+
+    async def collect():
+        client = AnthropicModelClient(get_anthropic_client())
+        frames = []
+        async for frame in iter_gateway_sse(payload, None, client):
+            frames.append(frame)
+        return frames
+
+    import asyncio
+
+    frames = asyncio.run(collect())
+    assert len(frames) >= 3
+    assert all(frame.endswith("\n\n") and frame.count("\n\n") == 1 for frame in frames)
+    assert frames[0].startswith("event: vinverse.tools\n")
+    delta_frames = [frame for frame in frames if frame.startswith("event: content_block_delta\n")]
+    assert len(delta_frames) == 2
+    assert frames[-1].startswith("event: vinverse.message\n")
+    text = "".join(json.loads(frame.split("data: ", 1)[1].split("\n", 1)[0])["delta"]["text"] for frame in delta_frames)
+    assert text == "Hello there"

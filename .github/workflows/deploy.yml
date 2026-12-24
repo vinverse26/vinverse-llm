@@ -37,6 +37,11 @@ jobs:
           docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPOSITORY:latest
           docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
 
+      # The projects mailbox key is not injected here. Create the Secrets
+      # Manager secret and grant the execution role GetSecretValue before
+      # adding a secrets input. See README "Projects mailbox". An update
+      # that sets secrets replaces the service's secret list, so that list
+      # has to include every secret the task already uses.
       - name: Deploy to ECS Express Mode
         uses: aws-actions/amazon-ecs-deploy-express-service@v1
         with:
